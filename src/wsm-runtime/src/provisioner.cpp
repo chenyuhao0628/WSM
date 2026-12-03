@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -110,8 +111,10 @@ ProvPlan Provisioner::plan() const {
     p.whpx_ready = whpx.hypervisor_present && whpx.partition_create_verified;
     std::error_code ec;
     fs::path inst = fs::path(root_) / "runtime" / "reims-ctl" / "installers";
+    uint64_t partial = 0;   // a resumable download already on disk
     for (auto& e : fs::directory_iterator(inst, ec)) {
         auto n = e.path().filename().string();
+        if (n.find(".part") != std::string::npos) partial = std::max<uint64_t>(partial, e.file_size(ec));
         // A complete offline installer image is 13-20 GB; a partial download ends in .part.
         if (n.find("-offline-installer.img") != std::string::npos && n.find(".part") == std::string::npos &&
             e.file_size(ec) > 10ull * 1000 * 1000 * 1000) {
@@ -123,8 +126,14 @@ ProvPlan Provisioner::plan() const {
             }
         }
     }
-    p.download_bytes = p.reuse_installer ? 0 : 19700000000ull;
-    p.disk_needed_bytes = (p.reuse_installer ? 0 : 19700000000ull) + 40000000000ull;
+    // The runtime disk grows to ~54 GB while macOS installs (measured: disk.qcow2 at 53.91 GB
+    // before first boot, #10), next to the 19.7 GB installer image, and is only compacted later
+    // (18.7 GB). The old 40 GB estimate let setup start on drives that then filled up mid-install.
+    constexpr uint64_t kInstallerBytes = 19700000000ull, kRuntimeBytes = 60000000000ull;
+    const uint64_t have_disk = disk_bytes();
+    p.download_bytes = p.reuse_installer ? 0 : kInstallerBytes;
+    p.disk_needed_bytes = (p.reuse_installer ? 0 : kInstallerBytes - std::min(partial, kInstallerBytes)) +
+                          (kRuntimeBytes - std::min(have_disk, kRuntimeBytes));
     p.drive = root_.substr(0, 2);
     ULARGE_INTEGER freeb{};
     if (GetDiskFreeSpaceExA((root_ + "\\").c_str(), &freeb, nullptr, nullptr)) p.free_bytes = freeb.QuadPart;
@@ -782,6 +791,17 @@ void Provisioner::run() {
         log("WHPX preflight failed: " + whpx.error_detail);
         fail("Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If the problem remains, check that hardware virtualization is enabled in BIOS/UEFI and the Windows hypervisor can start.");
         return;
+    }
+    {
+        // The wizard greys Install out on low space, but nothing stopped a retry or an API call
+        // from starting, and a full drive surfaced much later as a disk write failure.
+        const auto p = plan();
+        if (p.free_bytes && p.free_bytes < p.disk_needed_bytes) {
+            auto gb = [](uint64_t b) { return std::to_string((b + 500000000ull) / 1000000000ull); };
+            fail("Not enough free space on " + p.drive + ": macOS needs about " + gb(p.disk_needed_bytes) +
+                 " GB more, " + gb(p.free_bytes) + " GB is free. Free up space or install WSM on another drive.");
+            return;
+        }
     }
     if (!step_create_runtime()) return;
     if (!step_boot_recovery()) return;
