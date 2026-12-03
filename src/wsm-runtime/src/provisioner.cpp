@@ -236,10 +236,10 @@ static Verdict read_verdict(const std::vector<uint8_t>& px, int w, int h) {
     return Verdict::None;
 }
 
-bool Provisioner::guest_shell(const std::string& cmd) {
+bool Provisioner::guest_shell(const std::string& cmd, bool colours) {
     wsm::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
     // Paint neutral first so a stale green from a previous command can't be misread.
-    std::string line = std::string(kColourFns) + " printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H'; ( " + cmd + " ) && G || R";
+    std::string line = std::string(colours ? kColourFns : "") + " printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H'; ( " + cmd + " ) && G || R";
     log("guest$ " + cmd);
     // Clear any partial line or unclosed-quote continuation prompt (>) from an interrupted
     // command or retry before typing into Terminal.
@@ -359,13 +359,18 @@ static std::string qemu_exit_reason(const std::string& vm_dir) {
 
 bool Provisioner::step_boot_recovery() {
     set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
-    if (vm_running()) {
+    const bool was_running = vm_running();
+    if (was_running) {
         // Left running by an earlier attempt ("Try again"): its Terminal can sit at an unclosed
         // quote, a modifier can be stuck down, or the display has slept to black, which made this
         // step wait 10 minutes and then fail. Every attempt starts from a clean boot instead.
         log("runtime still running from an earlier attempt: restarting it");
-        if (!restart_vm()) { fail("The macOS installer didn't start."); return false; }
-    } else if (reims("start wsm-default") != 0) {
+        reims("stop " + vm_ + " --force");
+        for (int i = 0; i < 30 && vm_running(); ++i) Sleep(1000);
+    }
+    // Options are read at start, so the stick is attached while the runtime is off.
+    const bool stick = attach_install_stick();
+    if ((was_running || stick) ? !restart_vm() : reims("start wsm-default") != 0) {
         fail("The macOS installer didn't start."); return false;
     }
     // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
@@ -392,7 +397,41 @@ bool Provisioner::step_boot_recovery() {
         if (t >= 595) { fail("The macOS installer didn't finish starting within 10 minutes."); return false; }
     }
     if (!open_recovery_terminal()) { fail("WSM couldn't take control of the macOS installer."); return false; }
+    steps_on_stick_ = false;
+    if (stick) {
+        auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
+        guest_shell("ls /Volumes/*/wsm-install-steps.sh >/dev/null");
+        steps_on_stick_ = wait_verdict(this, dump, 60, nullptr) == Verdict::Green;
+        log(steps_on_stick_ ? "install steps: from the WSMSETUP stick" : "install steps: stick not visible, typing them");
+    }
     return true;
+}
+
+bool Provisioner::attach_install_stick() {
+    const std::string src = root_ + "\\src\\wsm-guest\\provision\\wsm-install-steps.sh";
+    const std::string dir = root_ + "\\cache\\tmp\\wsm-install-payload";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    fs::copy_file(src, dir + "\\wsm-install-steps.sh", fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        log("install stick: " + src + " missing, steps will be typed");
+        reims("set " + vm_ + " --extra-args \"\"");
+        return false;
+    }
+    std::string fwd = dir;
+    for (auto& c : fwd) if (c == '\\') c = '/';
+    // Same device as the first-boot payload (step_first_boot_setup), so it is known to mount in
+    // Recovery. External USB: `diskutil list internal physical` (the disk pick) never sees it.
+    return reims("set " + vm_ + " --extra-args \"-drive if=none,id=wsmsetup,driver=vvfat,dir=" + fwd +
+                 ",fat-type=16,label=WSMSETUP,read-only=on -device usb-storage,bus=xhci.0,drive=wsmsetup,removable=on\"") == 0;
+}
+
+// One install step: the script's function when the stick is there, else the full typed command.
+void Provisioner::install_step(const char* fn, const std::string& typed_fallback) {
+    if (steps_on_stick_)
+        guest_shell(std::string(". \"$(ls /Volumes/*/wsm-install-steps.sh | head -1)\" && ") + fn, false);
+    else
+        guest_shell(typed_fallback);
 }
 
 bool Provisioner::step_install() {
@@ -400,7 +439,7 @@ bool Provisioner::step_install() {
     set(ProvState::PreparingDisk, 46, "Preparing the disk");
     // The system disk is the internal physical disk that holds neither OpenCore nor the installer.
     // If it already carries "Macintosh HD" with the Install app (an interrupted earlier run), keep it.
-    guest_shell(
+    install_step("wsm_prep_disk",
         "if [ -d '/Volumes/Macintosh HD/Applications' ] || [ -d /Volumes/MacintoshHD/Applications ]; then true; else "
         "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
         "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
@@ -412,11 +451,11 @@ bool Provisioner::step_install() {
     const std::string pick_target =
         "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
         "diskutil info \"$c\" 2>/dev/null | grep -qE '(Volume Read-Only|Read-Only Volume): *No' && V=$c; done; [ -n \"$V\" ]";
-    guest_shell(pick_target);
+    install_step("wsm_pick_target", pick_target);
     if (wait_verdict(this, dump, 60, nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
 
     set(ProvState::CopyingInstaller, 50, "Copying the installer", "This takes a few minutes");
-    guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app 2>/dev/null | head -1); "
+    install_step("wsm_copy_installer", pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app 2>/dev/null | head -1); "
                 "if [ -z \"$A\" ]; then L=\"${V}Applications\"; mkdir -p \"$V/Applications\"; ln -sfn \"$V/Applications\" \"$L\"; "
                 "CM_BUILD=CM_BUILD installer -pkg /Volumes/Installer/InstallAssistant.pkg -target \"$V\"; rm -f \"$L\"; "
                 "A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1); fi; "
@@ -431,7 +470,7 @@ bool Provisioner::step_install() {
     // License acceptance was given explicitly by the user in the setup wizard (recorded in
     // runtime\config\license-acceptance.json) before begin() could be called.
     set(ProvState::Installing, 58, "Installing macOS", "Your PC can be used normally meanwhile");
-    guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
+    install_step("wsm_start_install", pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
                 "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");
     return true;
 }
