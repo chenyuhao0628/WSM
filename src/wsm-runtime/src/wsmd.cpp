@@ -20,6 +20,8 @@
 #include <winioctl.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 #include <tlhelp32.h>
 
 #include <atomic>
@@ -39,6 +41,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace {
 
@@ -164,7 +167,10 @@ std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBund
     return p == std::string::npos ? std::string{} : d.substr(p);
 }
 
-// Collects logs into %USERPROFILE%\Desktop\WSM-diagnostics-<time>.txt with the user name redacted.
+// Collects logs into the user's Desktop (WSM-diagnostics-<time>.txt) with the user name redacted.
+// The Desktop is looked up as a known folder: with OneDrive backup on it is not
+// %USERPROFILE%\Desktop, which made "Save diagnostic report" fail (#3, #13). WSM's logs folder
+// is the fallback.
 bool export_diagnostics(const std::string& root, std::string& out_path) {
     namespace fs = std::filesystem;
     char user[256] = {}; DWORD n = sizeof(user); GetUserNameA(user, &n);
@@ -192,14 +198,32 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     r << "\n== daemon runtime log (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-qemu.log", 32 * 1024);
     r << "\n== serial (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-serial.log", 16 * 1024);
     r << "\n== apps.json ==\n" << tail(fs::path(root) / "runtime" / "config" / "apps.json", 32 * 1024);
+    // Setup's own step log: what every setup failure report needs and the report left out.
+    r << "\n== provision.log (tail) ==\n" << tail(fs::path(root) / "logs" / "provision.log", 96 * 1024);
     char stamp[32]; SYSTEMTIME st; GetLocalTime(&st);
     snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    fs::path out = fs::path(prof) / "Desktop" / (std::string("WSM-diagnostics-") + stamp + ".txt");
-    std::ofstream o(out, std::ios::binary);
-    if (!o) return false;
-    o << redact(r.str());
-    out_path = out.string();
-    return true;
+    const std::string name = std::string("WSM-diagnostics-") + stamp + ".txt";
+    std::vector<fs::path> dirs;
+    PWSTR desk = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desk)) && desk) dirs.emplace_back(desk);
+    if (desk) CoTaskMemFree(desk);
+    dirs.push_back(fs::path(prof) / "Desktop");
+    dirs.push_back(fs::path(root) / "logs");
+    const std::string body = redact(r.str());
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        if (d.empty() || (!fs::is_directory(d, ec) && !fs::create_directories(d, ec))) continue;
+        fs::path out = d / name;
+        std::ofstream o(out, std::ios::binary);
+        if (!o) continue;
+        o << body;
+        o.close();
+        if (!o) continue;
+        auto u8 = out.u8string();   // path::string() throws on names outside the ANSI code page
+        out_path.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        return true;
+    }
+    return false;
 }
 
 // The macOS runtime must stay invisible: any top-level window owned by a QEMU process is hidden.
