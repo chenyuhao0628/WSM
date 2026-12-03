@@ -13,6 +13,8 @@
 
 #include "wsm/paths.hpp"
 
+#pragma comment(lib, "advapi32.lib")
+
 #include <filesystem>
 #include <string>
 
@@ -36,6 +38,18 @@ std::wstring utf8_to_wide(const std::string& s) {
     std::wstring out(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
     return out;
+}
+
+bool g_has_mica = false;
+bool g_dark_theme = false;
+
+// Windows' "Choose your default app mode": AppsUseLightTheme = 0 is dark. Missing (Windows 10
+// before 1809) means light.
+bool apps_use_dark_theme() {
+    DWORD v = 1, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS) return false;
+    return v == 0;
 }
 
 bool is_wsmd_listening() {
@@ -142,7 +156,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    // Behind a transparent WebView this is what shows wherever Mica doesn't (Windows 10, early
+    // Windows 11): it has to match the page's theme, or light-theme text sits on black (#1, #14).
+    const bool dark_theme = apps_use_dark_theme();
+    wc.hbrBackground = CreateSolidBrush(dark_theme ? RGB(0x1d, 0x21, 0x30) : RGB(0xf6, 0xf7, 0xfb));
     wc.lpszClassName = L"WsmNativeManagerWindow";
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(1));
     wc.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0));
@@ -163,11 +180,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         return 1;
     }
 
-    // Enable Windows 11 Immersive Dark Titlebar & Mica Backdrop
-    BOOL dark = TRUE;
+    // Title bar and Mica follow the Windows app theme, like the page does (prefers-color-scheme).
+    // Forcing dark here put the light theme's dark text on a dark backdrop (#1).
+    BOOL dark = dark_theme ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     DWORD backdrop = 2; /* DWMSBT_MAINWINDOW (Mica) */
-    DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
+    g_has_mica = SUCCEEDED(DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop)));
+    g_dark_theme = dark_theme;
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
@@ -201,7 +220,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                             g_controller->put_Bounds(bounds);
                             // Transparent WebView so the window's Mica backdrop shows through.
                             ComPtr<ICoreWebView2Controller2> c2;
-                            if (SUCCEEDED(g_controller.As(&c2))) c2->put_DefaultBackgroundColor({0, 0, 0, 0});
+                            // Without Mica (older builds) an opaque page background in the theme's colour.
+                            COREWEBVIEW2_COLOR bg = g_has_mica ? COREWEBVIEW2_COLOR{0, 0, 0, 0}
+                                                  : g_dark_theme ? COREWEBVIEW2_COLOR{255, 0x1d, 0x21, 0x30}
+                                                                 : COREWEBVIEW2_COLOR{255, 0xf6, 0xf7, 0xfb};
+                            if (SUCCEEDED(g_controller.As(&c2))) c2->put_DefaultBackgroundColor(bg);
                             const bool ready = std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\config\\runtime-ready.json");
                             std::wstring url = ready ? L"http://127.0.0.1:17421/" : L"http://127.0.0.1:17421/setup";
                             if (ready && wcsstr(GetCommandLineW(), L"--settings")) url += L"#settings";
