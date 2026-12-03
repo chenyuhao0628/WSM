@@ -9,6 +9,7 @@
 #include <shlobj.h>
 #include <wrl.h>
 #include <WebView2.h>
+#include <tlhelp32.h>
 
 #include "wsm/paths.hpp"
 
@@ -60,9 +61,37 @@ std::wstring exe_dir() {
     return std::filesystem::path(buf).parent_path().wstring();
 }
 
+// A wsmd.exe of another WSM install (an earlier one on another drive, still running in the
+// background) owns 127.0.0.1:17421 and serves its own, possibly deleted, files: "Setup not found"
+// after reinstalling elsewhere (#30). Only one wsmd can listen, so retire one that isn't ours.
+void stop_foreign_wsmd(const std::wstring& ours) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    bool stopped = false;
+    if (Process32FirstW(snap, &pe)) do {
+        if (_wcsicmp(pe.szExeFile, L"wsmd.exe") != 0) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+        if (!h) continue;
+        wchar_t img[MAX_PATH * 2] = {}; DWORD n = MAX_PATH * 2;
+        std::error_code ec;
+        if (QueryFullProcessImageNameW(h, 0, img, &n) &&
+            !std::filesystem::equivalent(std::filesystem::path(img), std::filesystem::path(ours), ec) &&
+            std::filesystem::exists(ours, ec)) {
+            TerminateProcess(h, 0);
+            WaitForSingleObject(h, 5000);
+            stopped = true;
+        }
+        CloseHandle(h);
+    } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    if (stopped) for (int i = 0; i < 25 && is_wsmd_listening(); ++i) Sleep(200);
+}
+
 void ensure_wsmd_running() {
-    if (is_wsmd_listening()) return;
     std::wstring wsmd_path = exe_dir() + L"\\wsmd.exe";
+    stop_foreign_wsmd(wsmd_path);
+    if (is_wsmd_listening()) return;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
