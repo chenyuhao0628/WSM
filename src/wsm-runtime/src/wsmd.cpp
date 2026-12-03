@@ -505,9 +505,24 @@ int main() {
     }
 
     const std::string wsm_root = wsm::core::resolve_wsm_root();
-    const std::string ui_dir = std::filesystem::exists(wsm_root + "\\src\\wsm-manager\\index.html")
-        ? (wsm_root + "\\src\\wsm-manager")
-        : (wsm_root + "\\ui");
+    // The UI ships next to the programs (<install>\\ui, wsmd in <install>\\bin). The WSM root can
+    // point elsewhere (WSM_ROOT, or a root.txt left by an earlier install on another drive), and
+    // resolving the UI only from it served "Setup not found" (#30). Dev tree first, as before.
+    const std::string ui_dir = [&] {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> c{fs::path(wsm_root) / "src" / "wsm-manager"};
+        char exe[MAX_PATH] = {};
+        if (GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0) {
+            fs::path bin = fs::path(exe).parent_path();
+            c.push_back(bin.parent_path() / "ui");
+            c.push_back(bin / "ui");
+        }
+        c.push_back(fs::path(wsm_root) / "ui");
+        std::error_code ec;
+        for (const auto& d : c) if (fs::exists(d / "setup.html", ec) && fs::exists(d / "index.html", ec)) return d.string();
+        return wsm_root + "\\ui";
+    }();
+    std::cout << "[wsmd] UI folder: " << ui_dir << "\n";
 
     wsm::core::VmManager vm;
     wsm::core::VmConfig vm_cfg;
@@ -850,11 +865,11 @@ int main() {
             resp = http_response(204, "No Content", "");
         } else if (method == "GET" && (path == "/" || path == "/index.html")) {
             std::string html = read_file_text(ui_dir + "\\index.html");
-            resp = html.empty() ? http_response(404, "Not Found", "UI not found", "text/plain")
+            resp = html.empty() ? http_response(404, "Not Found", "WSM's interface files are missing from " + ui_dir + ". Reinstall WSM.", "text/plain")
                                 : http_response(200, "OK", html, "text/html; charset=utf-8");
         } else if (method == "GET" && (path == "/setup" || path == "/setup.html")) {
             std::string html = read_file_text(ui_dir + "\\setup.html");
-            resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
+            resp = html.empty() ? http_response(404, "Not Found", "WSM's setup files are missing from " + ui_dir + ". Reinstall WSM.", "text/plain")
                                 : http_response(200, "OK", html, "text/html; charset=utf-8");
         } else if (method == "GET" && path == "/api/setup/plan") {
             auto p = provisioner.plan();
