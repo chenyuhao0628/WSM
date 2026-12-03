@@ -326,13 +326,59 @@ bool Provisioner::step_create_runtime() {
     return true;
 }
 
+// Why the runtime's QEMU went away, from reims-ctl's QEMU log (vm dir\logs\qemu.log): the
+// last error line, with a plain explanation for the failures users actually hit.
+static std::string qemu_exit_reason(const std::string& vm_dir) {
+    std::ifstream f(vm_dir + "\\logs\\qemu.log", std::ios::binary);
+    std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (all.find("Failed to create a virtual processor") != std::string::npos)
+        return "Windows Hypervisor Platform refused to create a virtual CPU for macOS (WHPX). "
+               "Restart Windows; if it keeps happening, turn off other hypervisor features that hold the "
+               "CPU (Memory Integrity / Core Isolation, other VM software) and try again.";
+    std::string last;
+    std::istringstream in(all);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find("warning:") != std::string::npos || line.find("WARN") != std::string::npos) continue;
+        if (line.find("rror") != std::string::npos || line.find("ailed") != std::string::npos) last = line;
+    }
+    auto colon = last.find(".exe: ");   // drop the QEMU path (it holds the user name)
+    if (colon != std::string::npos) last = last.substr(colon + 6);
+    return last.empty() ? "The macOS runtime stopped while it was starting."
+                        : "The macOS runtime stopped while it was starting: " + last;
+}
+
 bool Provisioner::step_boot_recovery() {
     set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
-    if (!vm_running() && reims("start wsm-default") != 0) { fail("The macOS installer didn't start."); return false; }
+    if (vm_running()) {
+        // Left running by an earlier attempt ("Try again"): its Terminal can sit at an unclosed
+        // quote, a modifier can be stuck down, or the display has slept to black, which made this
+        // step wait 10 minutes and then fail. Every attempt starts from a clean boot instead.
+        log("runtime still running from an earlier attempt: restarting it");
+        if (!restart_vm()) { fail("The macOS installer didn't start."); return false; }
+    } else if (reims("start wsm-default") != 0) {
+        fail("The macOS installer didn't start."); return false;
+    }
     // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
+    int qmp_down_s = 0;
     for (int t = 0; t < 600; t += 5) {
+        // QEMU that exits right after start (e.g. WHPX can't create a vCPU) used to look like a
+        // slow boot for the full 10 minutes. Gone for a minute: stop and say why.
+        if (!vm_running()) {
+            qmp_down_s += 5;
+            if (qmp_down_s >= 60) {
+                std::string why = qemu_exit_reason(vm_dir_);
+                log("runtime not reachable for 60 s while booting the installer: " + why);
+                fail(why);
+                return false;
+            }
+        } else {
+            qmp_down_s = 0;
+        }
         double lit = screen_fraction_nonblack();
         if (lit > 0.02) { Sleep(15000); break; }
+        // A slept display reads as black forever; Shift wakes it and types nothing.
+        if (t > 0 && t % 60 == 0) wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_key_qcode("shift");
         Sleep(5000);
         if (t >= 595) { fail("The macOS installer didn't finish starting within 10 minutes."); return false; }
     }
